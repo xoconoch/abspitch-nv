@@ -1,2 +1,2 @@
-nmft-nv.ndp
-plugin.wasm
+*.ndp
+*.wasm

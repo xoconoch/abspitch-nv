@@ -2,7 +2,7 @@
   "name": "Absolute Pitch",
   "id": "abspitch-nv",
   "author": "Xoconoch",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "description": "Replaces Navidrome's similar tracks/artists with Absolute Pitch API recommendations.",
   "config": {
     "schema": {
@@ -14,11 +14,42 @@
           "description": "Base URL for the Absolute Pitch server.",
           "default": "http://localhost:8100"
         },
-        "similarityThreshold": {
+        "minSimilarity": {
           "type": "number",
-          "title": "Similarity Threshold",
-          "description": "Excludes recommendations with similarity at or above this threshold, as they are likely duplicate tracks.",
-          "default": 0.98
+          "title": "Minimum Similarity",
+          "description": "Song recommendations below this similarity are discarded. Set to 0 to disable the filter.",
+          "default": 0.5,
+          "minimum": 0,
+          "maximum": 1
+        },
+        "mode": {
+          "type": "string",
+          "title": "Track Similarity Mode",
+          "description": "hybrid uses centered cosine plus a hubness penalty; centered removes the library mean; raw is the legacy cosine ranking.",
+          "enum": ["hybrid", "centered", "raw"],
+          "default": "hybrid"
+        },
+        "artistCap": {
+          "type": "integer",
+          "title": "Max Songs per Artist",
+          "description": "Maximum number of recommendations from a single artist. Set to 0 to disable the cap.",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 50
+        },
+        "diversify": {
+          "type": "boolean",
+          "title": "Diversify Results",
+          "description": "Use MMR to spread recommendations across the library instead of returning one tight cluster.",
+          "default": false
+        },
+        "duplicateThreshold": {
+          "type": "number",
+          "title": "Duplicate Threshold",
+          "description": "Audio near-duplicates above this centered-cosine similarity are removed. Set to 0 to disable.",
+          "default": 0.995,
+          "minimum": 0,
+          "maximum": 1
         }
       }
     },
@@ -31,7 +62,23 @@
         },
         {
           "type": "Control",
-          "scope": "#/properties/similarityThreshold"
+          "scope": "#/properties/minSimilarity"
+        },
+        {
+          "type": "Control",
+          "scope": "#/properties/mode"
+        },
+        {
+          "type": "Control",
+          "scope": "#/properties/artistCap"
+        },
+        {
+          "type": "Control",
+          "scope": "#/properties/diversify"
+        },
+        {
+          "type": "Control",
+          "scope": "#/properties/duplicateThreshold"
         }
       ]
     }

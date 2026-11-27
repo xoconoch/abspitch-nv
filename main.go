@@ -12,10 +12,20 @@ import (
 	"nmft-plugin/sonicsimilarity"
 )
 
-const configAPIUrl = "apiUrl"
-const defaultAPIUrl = "http://localhost:8100"
-const configSimilarityThreshold = "similarityThreshold"
-const defaultSimilarityThreshold = 0.98
+const (
+	configAPIUrl           = "apiUrl"
+	defaultAPIUrl          = "http://localhost:8100"
+	configMinSimilarity    = "minSimilarity"
+	defaultMinSimilarity   = 0.5
+	configMode             = "mode"
+	defaultMode            = "hybrid"
+	configArtistCap        = "artistCap"
+	defaultArtistCap       = 0
+	configDiversify        = "diversify"
+	defaultDiversify       = false
+	configDuplicateThresh  = "duplicateThreshold"
+	defaultDuplicateThresh = 0.995
+)
 
 // Compile-time check that we implement necessary interfaces
 var _ metadata.SimilarSongsByTrackProvider = (*nmftPlugin)(nil)
@@ -25,17 +35,28 @@ var _ sonicsimilarity.SonicSimilarity = (*nmftPlugin)(nil)
 // ---- API Response Structs (from OpenAPI spec) ----
 
 type trackNeighbor struct {
-	SubsonicID string  `json:"subsonic_id"`
-	Title      string  `json:"title"`
-	AlbumName  string  `json:"album_name"`
-	ArtistID   string  `json:"artist_id"`
-	ArtistName string  `json:"artist_name"`
-	Distance   float64 `json:"distance"`
+	SubsonicID string   `json:"subsonic_id"`
+	Title      string   `json:"title"`
+	AlbumName  string   `json:"album_name"`
+	ArtistID   string   `json:"artist_id"`
+	ArtistName string   `json:"artist_name"`
+	Distance   float64  `json:"distance"`
+	Similarity *float64 `json:"similarity,omitempty"`
+}
+
+// similarity prefers the calibrated field returned by current abspitch
+// servers and falls back to the legacy distance interpretation.
+func (t trackNeighbor) similarity() float64 {
+	if t.Similarity != nil {
+		return clamp01(*t.Similarity)
+	}
+	return clamp01(1 - t.Distance)
 }
 
 type artistNeighbor struct {
-	ArtistID string  `json:"artist_id"`
-	Distance float64 `json:"distance"`
+	ArtistID   string   `json:"artist_id"`
+	Distance   float64  `json:"distance"`
+	Similarity *float64 `json:"similarity,omitempty"`
 }
 
 type trackOut struct {
@@ -51,7 +72,6 @@ type nmftPlugin struct{}
 func init() {
 	metadata.Register(&nmftPlugin{})
 	sonicsimilarity.Register(&nmftPlugin{})
-	pdk.Log(pdk.LogDebug, "[Absolute Pitch] Plugin registered successfully")
 }
 
 func getConfigString(key, defaultValue string) string {
@@ -70,8 +90,57 @@ func getConfigFloat(key string, defaultValue float64) float64 {
 	return defaultValue
 }
 
+func getConfigInt(key string, defaultValue int) int {
+	if value, ok := pdk.GetConfig(key); ok && value != "" {
+		if val, err := strconv.Atoi(value); err == nil {
+			return val
+		}
+	}
+	return defaultValue
+}
+
+func getConfigBool(key string, defaultValue bool) bool {
+	if value, ok := pdk.GetConfig(key); ok && value != "" {
+		if val, err := strconv.ParseBool(value); err == nil {
+			return val
+		}
+	}
+	return defaultValue
+}
+
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
 func apiBase() string {
 	return getConfigString(configAPIUrl, defaultAPIUrl)
+}
+
+// neighborQuery builds the shared query string for track similarity calls.
+// It always sends the current knobs so that setting a value to zero disables
+// the corresponding filter instead of falling back to the server default.
+func neighborQuery(count int) url.Values {
+	q := url.Values{}
+	q.Set("limit", strconv.Itoa(count))
+	q.Set("deduplicate", "true")
+	q.Set("mode", getConfigString(configMode, defaultMode))
+	q.Set("min_similarity", strconv.FormatFloat(getConfigFloat(configMinSimilarity, defaultMinSimilarity), 'f', -1, 64))
+	q.Set("artist_cap", strconv.Itoa(getConfigInt(configArtistCap, defaultArtistCap)))
+	q.Set("duplicate_threshold", strconv.FormatFloat(getConfigFloat(configDuplicateThresh, defaultDuplicateThresh), 'f', -1, 64))
+	q.Set("diversify", strconv.FormatBool(getConfigBool(configDiversify, defaultDiversify)))
+	return q
+}
+
+func fetchLimit(count int) int {
+	// Over-fetch so that similarity and duplicate filtering can still fill the
+	// requested number of results.
+	return count*2 + 10
 }
 
 func httpGetJSON(url string, dst any) error {
@@ -103,20 +172,19 @@ func (p *nmftPlugin) GetSimilarSongsByTrack(input metadata.SimilarSongsByTrackRe
 	if count <= 0 {
 		count = 20
 	}
-	threshold := getConfigFloat(configSimilarityThreshold, defaultSimilarityThreshold)
-	limit := count + 10
+	threshold := getConfigFloat(configMinSimilarity, defaultMinSimilarity)
+	params := neighborQuery(fetchLimit(count))
 
-	url := fmt.Sprintf("%s/tracks/%s/neighbors?limit=%d&deduplicate=true", apiBase(), url.PathEscape(input.ID), limit)
+	endpoint := fmt.Sprintf("%s/tracks/%s/neighbors?%s", apiBase(), url.PathEscape(input.ID), params.Encode())
 
 	var apiResp []trackNeighbor
-	if err := httpGetJSON(url, &apiResp); err != nil {
+	if err := httpGetJSON(endpoint, &apiResp); err != nil {
 		return &metadata.SimilarSongsResponse{Songs: []metadata.SongRef{}}, nil // Fail gracefully
 	}
 
-	songs := make([]metadata.SongRef, 0, len(apiResp))
+	songs := make([]metadata.SongRef, 0, count)
 	for _, t := range apiResp {
-		similarity := normalizeSimilarity(t.Distance)
-		if similarity >= threshold {
+		if t.similarity() < threshold {
 			continue
 		}
 		songs = append(songs, metadata.SongRef{
@@ -157,17 +225,6 @@ func (p *nmftPlugin) GetSimilarArtists(input metadata.SimilarArtistsRequest) (*m
 
 // ---- SonicSimilarity Implementations ----
 
-func normalizeSimilarity(distance float64) float64 {
-	similarity := 1.0 - distance
-	if similarity < 0 {
-		similarity = 0
-	}
-	if similarity > 1 {
-		similarity = 1
-	}
-	return similarity
-}
-
 func (p *nmftPlugin) GetSonicSimilarTracks(input sonicsimilarity.GetSonicSimilarTracksRequest) (sonicsimilarity.SonicSimilarityResponse, error) {
 	if input.Song.ID == "" {
 		return sonicsimilarity.SonicSimilarityResponse{}, fmt.Errorf("song.id is required")
@@ -177,20 +234,20 @@ func (p *nmftPlugin) GetSonicSimilarTracks(input sonicsimilarity.GetSonicSimilar
 	if count <= 0 {
 		count = 10
 	}
-	threshold := getConfigFloat(configSimilarityThreshold, defaultSimilarityThreshold)
-	limit := count + 10
+	threshold := getConfigFloat(configMinSimilarity, defaultMinSimilarity)
+	params := neighborQuery(fetchLimit(count))
 
-	url := fmt.Sprintf("%s/tracks/%s/neighbors?limit=%d", apiBase(), url.PathEscape(input.Song.ID), limit)
+	endpoint := fmt.Sprintf("%s/tracks/%s/neighbors?%s", apiBase(), url.PathEscape(input.Song.ID), params.Encode())
 
 	var apiResp []trackNeighbor
-	if err := httpGetJSON(url, &apiResp); err != nil {
+	if err := httpGetJSON(endpoint, &apiResp); err != nil {
 		return sonicsimilarity.SonicSimilarityResponse{}, err
 	}
 
-	matches := make([]sonicsimilarity.SonicMatch, 0, len(apiResp))
+	matches := make([]sonicsimilarity.SonicMatch, 0, count)
 	for _, t := range apiResp {
-		similarity := normalizeSimilarity(t.Distance)
-		if similarity >= threshold {
+		sim := t.similarity()
+		if sim < threshold {
 			continue
 		}
 		matches = append(matches, sonicsimilarity.SonicMatch{
@@ -200,7 +257,7 @@ func (p *nmftPlugin) GetSonicSimilarTracks(input sonicsimilarity.GetSonicSimilar
 				Artist: t.ArtistName,
 				Album:  t.AlbumName,
 			},
-			Similarity: similarity,
+			Similarity: sim,
 		})
 		if len(matches) >= count {
 			break
